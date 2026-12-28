@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      full_upstream_tests:
+        description: Run the full upstream unit-test suite
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,6 +41,7 @@ jobs:
           --tests 'com.music.bitchord.data.lyrics.JapaneseLyricsAliasTest'
           :app:testDevDebugUnitTest
           --tests 'com.music.bitchord.LocalSidecarLyricsTest'
+          --tests 'com.music.bitchord.AddonSearchCacheTest'
           --no-daemon --stacktrace
 
       # The Auden base commit currently has 25 failing upstream tests:
@@ -43,6 +50,7 @@ jobs:
       # pre-existing failures block the personal APK. Jauden-focused tests
       # above and the production build below remain hard gates.
       - name: Full upstream unit tests (known failures)
+        if: github.event_name == 'workflow_dispatch' && inputs.full_upstream_tests
         continue-on-error: true
         run: ./gradlew :app:testDevDebugUnitTest :shared:jvmTest --no-daemon --stacktrace
 

@@ -9,7 +9,7 @@ Licensed under GPL-3.0, as upstream.
 - Display name: **Jauden**
 - Production application ID: `dev.jauden.app`
 - Development application ID: `dev.jauden.app.dev`
-- Version: `2.5.0-jauden1` (versionCode 59)
+- Version: `2.5.0-jauden2` (versionCode 60)
 - Auden's release updater is disabled because its APKs cannot update this
   separately signed package.
 
@@ -35,6 +35,9 @@ identity, not a public-distribution identity.
   re-ranked under the original query.
 - Addon search, including Qtide-backed catalogues, uses the same
   original-first expansion, recording-level de-duplication and re-ranking.
+  The first answer is shown before spelling expansions finish, each addon
+  publishes independently, and complete non-empty answers are cached in
+  memory for five minutes.
 - Local library and offline search use the same matcher, so kana, spacing,
   full-width text and romaji can find the same local recording.
 
@@ -80,7 +83,7 @@ The phone app requires JDK 17+, Android SDK platform 37, NDK and CMake
 ```
 
 CI hard-gates the Jauden-focused unit tests and the production APK build.
-It also runs the full upstream unit-test suite for visibility. At the Auden
+The full upstream unit-test suite runs only when manually requested. At the Auden
 base commit that suite has 25 known failures: every locale is missing 71
 newer string keys, and ReplayYearModel and DJ tests fail. Those upstream
 failures are reported but do not block the personal APK.

@@ -386,6 +386,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _addonResults = MutableStateFlow<UiState<List<Song>>?>(null)
     val addonResults: StateFlow<UiState<List<Song>>?> = _addonResults.asStateFlow()
     private var addonSearchJob: Job? = null
+    private val addonSearchGeneration = AtomicLong(0L)
+    private val addonSearchCache = AddonSearchCache<List<Song>>(
+        maxEntries = ADDON_SEARCH_CACHE_ENTRIES,
+        ttlMs = ADDON_SEARCH_CACHE_TTL_MS,
+    )
 
     /** The words typed into the Addons search before, newest first. */
     val addonSearchHistory: StateFlow<List<String>> = SearchHistory.addonRecent
@@ -2695,10 +2700,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Asks every enabled addon for [q] in parallel. A slow or failing addon
      * only costs its own rows; the list is the rest of them, round-robin so
      * no single catalogue buries the others.
+     *
+     * Rows are published as each addon answers, and again when a Japanese
+     * spelling expansion lands. Waiting for every catalogue and every
+     * variant before showing anything made a slightly slow lossless source
+     * feel broken even when its first answer was already usable.
      */
     private fun runAddonSearch(q: String) {
         SearchHistory.recordAddonQuery(q)
         addonSearchJob?.cancel()
+        val generation = addonSearchGeneration.incrementAndGet()
         _searchScrollReset.value += 1
         // Every enabled addon, including ones the connection's quality setting
         // skips for playback: their rows are still worth seeing, and the
@@ -2710,20 +2721,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         _addonResults.value = UiState.Loading
         addonSearchJob = viewModelScope.launch {
-            val perAddon = coroutineScope {
-                addons.map { addon ->
+            val perAddon = MutableList<List<Song>>(addons.size) { emptyList() }
+            fun publish(final: Boolean = false) {
+                if (generation != addonSearchGeneration.get()) return
+                val merged = buildList {
+                    val longest = perAddon.maxOfOrNull { it.size } ?: 0
+                    for (i in 0 until longest) perAddon.forEach { rows -> rows.getOrNull(i)?.let(::add) }
+                }
+                if (final || merged.isNotEmpty()) {
+                    _addonResults.value = UiState.Success(merged)
+                }
+            }
+            coroutineScope {
+                addons.mapIndexed { index, addon ->
                     async {
-                        withTimeoutOrNull(ADDON_SEARCH_TIMEOUT_MS) {
-                            searchAddonJapanese(addon, q, ADDON_SEARCH_LIMIT)
+                        val rows = withTimeoutOrNull(ADDON_SEARCH_TIMEOUT_MS) {
+                            searchAddonJapanese(addon, q, ADDON_SEARCH_LIMIT) { partial ->
+                                perAddon[index] = partial
+                                publish()
+                            }
                         } ?: emptyList()
+                        perAddon[index] = rows
+                        publish()
                     }
-                }.map { it.await() }
+                }.awaitAll()
             }
-            val merged = buildList {
-                val longest = perAddon.maxOfOrNull { it.size } ?: 0
-                for (i in 0 until longest) perAddon.forEach { rows -> rows.getOrNull(i)?.let(::add) }
-            }
-            _addonResults.value = UiState.Success(merged)
+            publish(final = true)
         }
     }
 
@@ -2736,23 +2759,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * from every spelling are merged by source id and by the recording's
      * normalised title, artist and duration, then ranked for the original
      * query rather than for whichever variant happened to find them.
+     *
+     * [onPartial] receives the ranked first answer before any expansion
+     * starts. A recent complete answer is served from [addonSearchCache];
+     * empty answers are deliberately not cached, so a transient catalogue
+     * failure does not stick.
      */
     private suspend fun searchAddonJapanese(
         addon: AddonSource,
         query: String,
         limit: Int,
+        onPartial: ((List<Song>) -> Unit)? = null,
     ): List<Song> = coroutineScope {
+        val cacheKey = listOf(
+            addon.configId,
+            addon.config.baseUrl.hashCode().toString(),
+            addon.config.pickedQuality.orEmpty(),
+            JapaneseTrackMatcher.compactKey(query),
+            limit.toString(),
+        ).joinToString(separator = "\u0000")
+        addonSearchCache.get(cacheKey)?.let { cached ->
+            onPartial?.invoke(cached)
+            return@coroutineScope cached
+        }
+
         val variants = if (JapaneseTrackMatcher.containsJapanese(query)) {
             JapaneseTrackMatcher.queryVariants(query, limit = 3)
         } else {
             listOf(query)
         }
-        val first = runCatching { addon.search(variants.first(), limit = limit) }.getOrDefault(emptyList())
         fun score(song: Song): Int = JapaneseTrackMatcher.searchScore(
             query,
             JapaneseTrackMatcher.Track(song.title, song.artist, song.albumName, song.durationMillis()),
         )
-        val expansions = if (variants.size <= 1 || first.any { score(it) >= 100 }) {
+        fun ranked(rows: List<Song>): List<Song> {
+            val seenIds = HashSet<String>()
+            val seenRecordings = HashSet<String>()
+            return rows
+                .filter { song ->
+                    seenIds.add(song.videoId) && seenRecordings.add(
+                        JapaneseTrackMatcher.dedupeKey(
+                            song.title,
+                            song.artist,
+                            song.durationMillis(),
+                        ),
+                    )
+                }
+                .withIndex()
+                .sortedWith(
+                    compareByDescending<IndexedValue<Song>> { score(it.value) }
+                        .thenBy { it.index },
+                )
+                .map { it.value }
+                .take(limit)
+        }
+
+        val first = runCatching { addon.search(variants.first(), limit = limit) }.getOrDefault(emptyList())
+        val needsExpansion = variants.size > 1 && first.none { score(it) >= 100 }
+        if (needsExpansion && first.isNotEmpty()) {
+            onPartial?.invoke(ranked(first))
+        }
+        val expansions = if (!needsExpansion) {
             emptyList()
         } else {
             variants.drop(1).map { variant ->
@@ -2761,25 +2828,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }.awaitAll().flatten()
         }
-        val seenIds = HashSet<String>()
-        val seenRecordings = HashSet<String>()
-        (first + expansions)
-            .filter { song ->
-                seenIds.add(song.videoId) && seenRecordings.add(
-                    JapaneseTrackMatcher.dedupeKey(
-                        song.title,
-                        song.artist,
-                        song.durationMillis(),
-                    ),
-                )
-            }
-            .withIndex()
-            .sortedWith(
-                compareByDescending<IndexedValue<Song>> { score(it.value) }
-                    .thenBy { it.index },
-            )
-            .map { it.value }
-            .take(limit)
+        ranked(first + expansions).also { rows ->
+            if (rows.isNotEmpty()) addonSearchCache.put(cacheKey, rows)
+        }
     }
 
     /**
@@ -3008,22 +3059,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
             val addons = SourceRegistry.active().filterIsInstance<AddonSource>()
             if (addons.isEmpty()) return@launch
-            val found = coroutineScope {
+            // Publish each catalogue as it answers instead of holding the
+            // fastest lossless source hostage to the slowest one. Only rows
+            // this connection would let play are mixed in.
+            coroutineScope {
                 addons.map { addon ->
                     async {
-                        withTimeoutOrNull(EXTRAS_ADDON_TIMEOUT_MS) {
+                        val songs = withTimeoutOrNull(EXTRAS_ADDON_TIMEOUT_MS) {
                             searchAddonJapanese(addon, request.query, EXTRAS_PER_SOURCE)
                         } ?: emptyList()
+                        val rows = songs
+                            .filter {
+                                SourceRegistry.permitsForPlayback(
+                                    SourceRegistry.parseTrackKey(it.videoId)?.first,
+                                    ceiling,
+                                )
+                            }
+                            .map { SearchResult.Track(it) }
+                        addExtras(request, key, rows)
                     }
                 }.awaitAll()
             }
-            // Round-robin, so no one catalogue buries the others; only what this connection would let play.
-            val rows = buildList {
-                val longest = found.maxOfOrNull { it.size } ?: 0
-                for (i in 0 until longest) found.forEach { songs -> songs.getOrNull(i)?.let(::add) }
-            }.filter { SourceRegistry.permitsForPlayback(SourceRegistry.parseTrackKey(it.videoId)?.first, ceiling) }
-                .map { SearchResult.Track(it) }
-            addExtras(request, key, rows)
         }
     }
 
@@ -3345,6 +3401,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         /** Per-addon budget for the Addons search tab; a slow addon is left out, not waited on. */
         private const val ADDON_SEARCH_TIMEOUT_MS = 12_000L
         private const val ADDON_SEARCH_LIMIT = 20
+        private const val ADDON_SEARCH_CACHE_ENTRIES = 48
+        private const val ADDON_SEARCH_CACHE_TTL_MS = 5 * 60_000L
 
         /** What the device and the addons add to the one search: how long an addon is waited for, and how much each gives. */
         private const val EXTRAS_ADDON_TIMEOUT_MS = 6_000L
