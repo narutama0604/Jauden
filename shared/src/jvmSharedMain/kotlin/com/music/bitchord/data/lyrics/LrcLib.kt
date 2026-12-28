@@ -1,6 +1,7 @@
 package com.music.bitchord.data.lyrics
 
 import com.music.bitchord.data.Http
+import com.music.bitchord.data.search.JapaneseTrackMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -11,7 +12,6 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
-import kotlin.math.abs
 
 /**
  * Lyrics from LRCLIB — a free, key-less, community lyrics database.
@@ -32,8 +32,8 @@ object LrcLib {
     /** Synced lyrics artifact for a track, or null when nothing usable is published. */
     suspend fun artifact(title: String, artist: String, durationMs: Long): LyricsArtifact? =
         withContext(Dispatchers.IO) {
-            val cleanTitle = title.clean()
-            val cleanArtist = artist.clean()
+            val cleanTitle = JapaneseTrackMatcher.cleanTitle(title)
+            val cleanArtist = JapaneseTrackMatcher.cleanArtist(artist)
             val seconds = (durationMs / 1000).toInt()
 
             val exact = runCatching { exactMatch(cleanTitle, cleanArtist, seconds) }.getOrNull()
@@ -65,8 +65,10 @@ object LrcLib {
     }
 
     /**
-     * Fuzzy fallback. Prefers whichever hit is closest in length to what we're
-     * actually playing — same song, different edit, would drift otherwise.
+     * Fuzzy fallback. A hit must first be the same recording by title,
+     * artist or near-identical duration, with the same Live / Remix-style
+     * version markers; only then does closeness in length rank it. Choosing
+     * by duration alone could borrow a cover that happens to run as long.
      */
     private fun bestSearchHit(title: String, artist: String, seconds: Int): String? {
         val url = "$BASE/search".toHttpUrl().newBuilder()
@@ -75,12 +77,21 @@ object LrcLib {
             .build()
         val body = get(url.toString()) ?: return null
         val hits = json.parseToJsonElement(body) as? JsonArray ?: return null
+        val wanted = JapaneseTrackMatcher.Track(title, artist, durationMs = seconds * 1_000L)
         return hits.mapNotNull { it as? JsonObject }
             .filter { it["syncedLyrics"]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true }
-            .minByOrNull {
-                val d = it["duration"]?.jsonPrimitive?.doubleOrNull ?: 0.0
-                abs(d - seconds)
+            .mapNotNull { hit ->
+                val candidate = JapaneseTrackMatcher.Track(
+                    title = hit["trackName"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    artist = hit["artistName"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    album = hit["albumName"]?.jsonPrimitive?.contentOrNull,
+                    durationMs = ((hit["duration"]?.jsonPrimitive?.doubleOrNull ?: 0.0) * 1_000).toLong(),
+                )
+                val score = JapaneseTrackMatcher.lyricsScore(wanted, candidate)
+                if (score == Int.MIN_VALUE) null else hit to score
             }
+            .maxByOrNull { it.second }
+            ?.first
             ?.get("syncedLyrics")?.jsonPrimitive?.contentOrNull
     }
 
@@ -181,17 +192,6 @@ object LrcLib {
     private const val ALIGNMENT_MARKER = "<R>"
 
     /**
-     * YouTube Music titles are noisy — "(From "Raees")", "| Official Video",
-     * "(Lyrical)" — and LRCLIB matches on the plain song name.
-     */
-    private fun String.clean(): String = this
-        .replace(NOISE, " ")
-        .substringBefore(" | ")
-        .replace(Regex("\\s+"), " ")
-        .trim()
-        .ifBlank { this }
-
-    /**
      * The `<mm:ss.xx>` runs of an "enhanced" A2 line, as words.
      *
      * Each run ends where the next one starts, which is why a line written by
@@ -235,9 +235,4 @@ object LrcLib {
     private val STAMP = Regex("""\[(\d{1,2}):(\d{2})[.:](\d{2,3})]""")
     private val VOICE_TAG = Regex("""^\s*(v\d+):\s*""", RegexOption.IGNORE_CASE)
     private val WORD_STAMP = Regex("""<(\d{1,3}):(\d{2})[.:](\d{2,3})>""")
-    private val NOISE = Regex(
-        """\((?:from|feat\.?|official|lyrical|video|audio|remix)[^)]*\)|\[[^]]*]|""" +
-            """\b(?:official (?:video|audio|music video)|lyrical|full song|4k video)\b""",
-        RegexOption.IGNORE_CASE,
-    )
 }

@@ -2,6 +2,8 @@ package com.music.bitchord.data
 
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.model.durationMillis
+import com.music.bitchord.data.search.JapaneseTrackMatcher
 import com.music.bitchord.data.settings.LocalMusicSort
 import com.music.bitchord.download.DownloadedCollection
 import com.music.bitchord.download.Downloads
@@ -302,10 +304,13 @@ fun Song.directory(): String? = localPath?.replace('\\', '/')?.substringBeforeLa
  * into the Search tab with its Library source picked, which has to find the
  * same tracks a folder would.
  */
-fun Song.matchesSearch(query: String): Boolean =
-    title.contains(query, ignoreCase = true) ||
-        artist.contains(query, ignoreCase = true) ||
-        albumName?.contains(query, ignoreCase = true) == true
+fun Song.matchesSearch(query: String): Boolean = searchScore(query) > 0
+
+/** Japanese-aware relevance for a local row; higher is a better answer. */
+fun Song.searchScore(query: String): Int = JapaneseTrackMatcher.searchScore(
+    query,
+    JapaneseTrackMatcher.Track(title, artist, albumName, durationMillis()),
+)
 
 /** A device folder's running order, per the sort its top bar menu picked. */
 fun List<Song>.sortedForLibrary(order: LocalMusicSort): List<Song> = when (order) {

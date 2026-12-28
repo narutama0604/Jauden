@@ -14,14 +14,13 @@ import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.search.JapaneseTrackMatcher
 import com.music.bitchord.download.Downloads
 import com.music.bitchord.playback.AudioCache
 import dev.auden.library.LocalPlaylists
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.text.Normalizer
-import java.util.Locale
 
 /**
  * Search with no connection: the same Search tab, answered from everything the phone can play without one — the songs
@@ -332,29 +331,19 @@ object OfflineSearch {
     suspend fun forMixing(context: Context, query: String): List<SearchResult> =
         search(context, query, SearchFilter.ALL).map { if (it is SearchResult.TopTrack) SearchResult.Track(it.song) else it }
 
-    /** Songs whose title, artist or album holds every word, best match first. */
-    private fun songs(all: List<Entry>, tokens: List<String>): List<Entry> =
-        all.mapNotNull { entry ->
-            val rank = rank(entry, tokens) ?: return@mapNotNull null
-            rank to entry
+    /** Songs whose title, artist or album answers the words, best Japanese-aware match first. */
+    private fun songs(all: List<Entry>, tokens: List<String>): List<Entry> {
+        val phrase = tokens.joinToString(" ")
+        return all.mapNotNull { entry ->
+            val score = JapaneseTrackMatcher.searchScore(
+                phrase,
+                JapaneseTrackMatcher.Track(entry.song.title, entry.song.artist, entry.song.albumName),
+            )
+            if (score <= 0) null else score to entry
         }
-            .sortedWith(compareBy({ it.first }, { it.second.title }))
+            .sortedWith(compareByDescending<Pair<Int, Entry>> { it.first }.thenBy { it.second.title })
             .map { it.second }
             .take(MAX_SONGS)
-
-    /** Lower is better: the title starts with the words, then holds them, then the artist or the album does. */
-    private fun rank(entry: Entry, tokens: List<String>): Int? {
-        val text = entry.title + " " + entry.artist + " " + entry.album
-        if (!tokens.all { it in text }) return null
-        val phrase = tokens.joinToString(" ")
-        return when {
-            entry.title == phrase -> 0
-            entry.title.startsWith(phrase) -> 1
-            tokens.all { it in entry.title } -> 2
-            entry.artist.startsWith(phrase) -> 3
-            tokens.all { it in entry.artist } -> 4
-            else -> 5
-        }
     }
 
     /**
@@ -375,7 +364,13 @@ object OfflineSearch {
     }
 
     private fun albums(all: List<Entry>, tokens: List<String>): List<BrowseItem> =
-        all.filter { it.album.isNotBlank() && tokens.all { token -> token in it.album || token in it.artist } }
+        all.filter { entry ->
+            entry.album.isNotBlank() && tokens.all { token ->
+                val key = JapaneseTrackMatcher.compactKey(token)
+                key in JapaneseTrackMatcher.compactKey(entry.album) ||
+                    key in JapaneseTrackMatcher.compactKey(entry.artist)
+            }
+        }
             .groupBy { it.song.albumName }
             .mapNotNull { (name, entries) ->
                 name?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
@@ -395,7 +390,10 @@ object OfflineSearch {
         for (entry in all) {
             for (name in ArtistSplitter.split(entry.song.artist)) {
                 val key = fold(name)
-                if (key.isBlank() || !tokens.all { it in key }) continue
+                if (key.isBlank() || !tokens.all {
+                        JapaneseTrackMatcher.compactKey(it) in JapaneseTrackMatcher.compactKey(key)
+                    }
+                ) continue
                 val before = found[key]
                 found[key] = (before?.first ?: entry) to ((before?.second ?: 0) + 1)
             }
@@ -416,7 +414,10 @@ object OfflineSearch {
     }
 
     private fun playlists(tokens: List<String>): List<BrowseItem> {
-        fun matches(title: String) = fold(title).let { folded -> tokens.all { it in folded } }
+        fun matches(title: String): Boolean {
+            val folded = JapaneseTrackMatcher.compactKey(title)
+            return tokens.all { JapaneseTrackMatcher.compactKey(it) in folded }
+        }
         val library = LocalPlaylists.playlists.value.filter { matches(it.title) }.map { playlist ->
             BrowseItem(
                 browseId = "local:playlist:" + playlist.id,
@@ -449,19 +450,13 @@ object OfflineSearch {
 
     // ---- Words ------------------------------------------------------------------------------------------------------
 
-    /** Lower case and without accents, so "Cafe" finds "Café". */
     /** Sorted by title with each title folded once, not at every comparison. */
     private fun List<ShelfItem>.sortedByFolded(): List<ShelfItem> =
         map { fold(it.title) to it }.sortedBy { it.first }.map { it.second }
 
-    // Built once: fold runs for every song of the device, and compiling these on each call made a Library of a few
-    // thousand songs a stall of its own, offline, where the artists and albums are read from the device's music.
-    private val MARKS = Regex("\\p{Mn}+")
-    private val SPACES = Regex("\\s+")
-
-    private fun fold(text: String): String =
-        Normalizer.normalize(text.lowercase(Locale.ROOT), Normalizer.Form.NFD)
-            .replace(MARKS, "")
-            .replace(SPACES, " ")
-            .trim()
+    /**
+     * One comparable spelling for accents, width, kana and spacing, so
+     * "Cafe" finds "Café" and "キラリ" finds "きらり".
+     */
+    private fun fold(text: String): String = JapaneseTrackMatcher.normalize(text)
 }

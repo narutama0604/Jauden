@@ -1,10 +1,11 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.search.JapaneseTrackMatcher
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import java.text.Normalizer
 import java.util.Locale
 import kotlin.math.abs
 
@@ -127,25 +128,17 @@ object LrcRed {
     private fun versionOf(title: String): Set<String> {
         val extras = BRACKETED.findAll(title).joinToString(" ") { it.value } +
             " " + title.substringAfter(" - ", "")
-        return normalized(extras).split(' ').filter { it in VERSION_WORDS }.toSet()
+        return normalized(extras).split(' ').filter { it in VERSION_WORDS }.toSet() +
+            (JapaneseTrackMatcher.versionSignature(title) - "remaster")
     }
 
     private fun artistsOf(artist: String): Set<String> =
         artist.split(ARTIST_SEPARATORS).map(::normalized).filter { it.isNotEmpty() }.toSet()
 
-    /** Lower case, accents off ("ROSÉ" is "rose"), and only letters and digits. */
-    private fun normalized(value: String): String =
-        Normalizer.normalize(value, Normalizer.Form.NFD)
-            .replace(COMBINING_MARKS, "")
-            .lowercase(Locale.ROOT)
-            .map { if (it.isLetterOrDigit()) it else ' ' }
-            .joinToString("")
-            .replace(WHITESPACE, " ")
-            .trim()
+    /** NFKC, accents off, kana folded, and only letters and digits. */
+    private fun normalized(value: String): String = JapaneseTrackMatcher.normalize(value)
 
-    private val BRACKETED = Regex("""[(\[][^)\]]*[)\]]""")
-    private val COMBINING_MARKS = Regex("""\p{Mn}+""")
-    private val WHITESPACE = Regex("""\s+""")
+    private val BRACKETED = Regex("""[(\[（][^)\]）]*[)\]）]""")
     private val ARTIST_SEPARATORS = Regex(
         """\s*(?:,|&|;|/|\s+and\s+|\s+x\s+|\s+with\s+|\s+feat\.?\s+|\s+ft\.?\s+)\s*""",
         RegexOption.IGNORE_CASE,

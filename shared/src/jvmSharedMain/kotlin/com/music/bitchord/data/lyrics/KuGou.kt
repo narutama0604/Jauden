@@ -1,5 +1,7 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.search.JapaneseTrackMatcher
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -101,18 +103,17 @@ object KuGou {
 
     private fun keyword(title: String, artist: String, album: String?) = Keyword(
         buildString {
-            append(title.stripParenthetical())
+            // Credits and upload packaging go; Live / Remix and other
+            // version markers stay, because they name another recording.
+            append(JapaneseTrackMatcher.cleanTitle(title))
             append(" - ")
-            append(artist.stripParenthetical())
+            append(JapaneseTrackMatcher.cleanArtist(artist))
             if (!album.isNullOrBlank()) {
                 append(' ')
                 append(album)
             }
         },
     )
-
-    private fun String.stripParenthetical(): String =
-        replace(Regex("""[(（].*?[)）]"""), "").trim().ifBlank { this }
 
     /**
      * KuGou's lyric files open and close with uncredited lines — songwriter,

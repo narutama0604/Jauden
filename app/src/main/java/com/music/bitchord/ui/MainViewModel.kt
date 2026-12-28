@@ -37,6 +37,7 @@ import com.music.bitchord.data.spotify.SpotifyImporter
 import com.music.bitchord.data.spotify.SpotifyLibrary
 import com.music.bitchord.data.spotify.SpotifyTrack
 import com.music.bitchord.data.lyrics.EmbeddedLyrics
+import com.music.bitchord.data.lyrics.LocalSidecarLyrics
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsArtifactFormat
 import com.music.bitchord.data.lyrics.LyricsRepository
@@ -65,6 +66,8 @@ import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.SongMenu
+import com.music.bitchord.data.model.durationMillis
+import com.music.bitchord.data.search.JapaneseTrackMatcher
 import com.music.bitchord.data.model.SubscriptionState
 import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.model.UserPlaylist
@@ -121,6 +124,7 @@ import com.music.bitchord.data.LocalArtistShelves
 import com.music.bitchord.data.LocalGroups
 import com.music.bitchord.data.OfflinePlaylists
 import com.music.bitchord.data.matchesSearch
+import com.music.bitchord.data.searchScore
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -403,7 +407,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val term = query.trim()
         when {
             term.isEmpty() -> null
-            state is UiState.Success -> UiState.Success(state.data.filter { it.matchesSearch(term) })
+            state is UiState.Success -> UiState.Success(
+                state.data.filter { it.matchesSearch(term) }
+                    .sortedByDescending { it.searchScore(term) },
+            )
             else -> state
         }
     }.flowOn(Dispatchers.Default)
@@ -558,6 +565,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         durationMs: Long,
         album: String? = null,
         localUri: String? = null,
+        localPath: String? = null,
         localLyricsUri: String? = null,
         localLyricsSource: String? = null,
         localLyricsFormat: String? = null,
@@ -571,7 +579,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val key = lyricsLookupKey(
             videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
-        ) + (localLyricsUri ?: localUri ?: "")
+        ) + (localLyricsUri ?: localPath ?: localUri ?: "")
         if (lyricsFor == key) return
         // The duration lands a beat after the track, and a database match needs
         // it. Turned away here rather than inside the job below: claiming the
@@ -580,7 +588,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // dropped as a duplicate, and leave the track marked as being looked up
         // by nobody — which is what left a paused track loading for ever, since
         // pausing is when the duration is most likely to arrive a frame late.
-        if (localUri == null && durationMs <= 0L) return
+        if (localUri == null && localPath == null && durationMs <= 0L) return
         lyricsFor = key
         // Its own timing, if the listener gave it one.
         dev.auden.library.lyrics.SongLyricsOffset.onSongChanged(videoId)
@@ -597,7 +605,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _lyrics.value = null
         _lyricsSource.value = null
         lyricsJob?.cancel()
-        if (sources.isEmpty() && localLyricsUri.isNullOrBlank() && localUri.isNullOrBlank()) {
+        if (sources.isEmpty() && localLyricsUri.isNullOrBlank() && localUri.isNullOrBlank() && localPath.isNullOrBlank()) {
             // Switched off, or every source unticked. Nothing to look up, and
             // nothing to say about it — the player drops the lyric strip
             // rather than reporting a track with no lyrics.
@@ -658,9 +666,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
 
-            // 1. Check for local sidecar lyrics (.lrc / .ttml)
-            if (!localLyricsUri.isNullOrBlank() && !localLyricsFormat.isNullOrBlank()) {
-                val localSidecar = withContext(Dispatchers.IO) {
+            // 1. Local lyrics before the network. A downloaded track records
+            // its sidecar; an existing library file may simply have a
+            // same-stem .ttml, .lrc or .lrc.txt beside it. Synced local
+            // lyrics finish the lookup. Plain local lyrics are kept as the
+            // fallback while online sources get a chance to beat them.
+            var plainLocal: LyricsRepository.Result? = null
+            val recordedSidecar = if (!localLyricsUri.isNullOrBlank() && !localLyricsFormat.isNullOrBlank()) {
+                withContext(Dispatchers.IO) {
                     val content = LyricsSidecarStore.read(
                         getApplication(),
                         Uri.parse(localLyricsUri),
@@ -677,33 +690,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         null
                     }
                 }
-                if (localSidecar != null) {
-                    _lyrics.value = localSidecar.lines
-                    _lyricsSource.value = localSidecar.source
+            } else {
+                null
+            }
+            val discoveredSidecar = if (recordedSidecar == null) {
+                LocalSidecarLyrics.forLocalFile(getApplication(), localUri, localPath)
+            } else {
+                null
+            }
+            (recordedSidecar ?: discoveredSidecar)?.let { sidecar ->
+                if (sidecar.lines.any { it.timeMs > 0L }) {
+                    _lyrics.value = sidecar.lines
+                    _lyricsSource.value = sidecar.source
                     _lyricsChecked.value = true
                     if (retryForFavorite) lyricsFor = null
                     return@launch
                 }
+                plainLocal = sidecar
             }
 
-            // 2. The file first, and without the duration gate below: a length is
-            // only needed to *match* a track against a stranger's database, and
-            // nothing is being matched here — these lyrics were written into
-            // this exact file, for this exact recording.
+            // 2. Embedded lyrics, without the duration gate below: a length
+            // is only needed to match a track against a stranger's database,
+            // and nothing is being matched here.
             if (localUri != null) {
                 EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
-                    _lyrics.value = embedded
-                    // No source to name: what the file records is the lyrics,
-                    // not which of the eight services they came from months ago.
-                    _lyricsSource.value = null
-                    _lyricsChecked.value = true
-                    if (retryForFavorite) lyricsFor = null
-                    return@launch
+                    if (EmbeddedLyrics.isSynced(embedded)) {
+                        _lyrics.value = embedded
+                        _lyricsSource.value = null
+                        _lyricsChecked.value = true
+                        if (retryForFavorite) lyricsFor = null
+                        return@launch
+                    }
+                    if (plainLocal == null) {
+                        plainLocal = LyricsRepository.Result(LyricsSource.LRCLIB, embedded)
+                    }
                 }
             }
 
             if (durationMs <= 0L) {
-                // Duration arrives a beat after the track does; wait for it.
+                // Duration arrives a beat after the track does; wait for it,
+                // with plain local words already on screen meanwhile.
+                plainLocal?.let {
+                    _lyrics.value = it.lines
+                    _lyricsSource.value = it.source
+                    _lyricsChecked.value = true
+                }
                 lyricsFor = null
                 return@launch
             }
@@ -712,8 +743,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             ) {
                 // Only what is on the device (sidecar, embedded, downloaded) is lyrics offline; no provider is asked by itself:
                 // with offline mode chosen by hand they can still be asked for from the lyrics page.
-                _lyrics.value = null
-                _lyricsSource.value = null
+                _lyrics.value = plainLocal?.lines
+                _lyricsSource.value = plainLocal?.source
                 _lyricsChecked.value = true
                 lyricsFor = null
                 return@launch
@@ -729,7 +760,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 onSourceCancelled = { source -> providerCancelled(generation, source) },
             )
-            val selected = selectedLyricsSource?.let(lyricsProviderResults::get) ?: found
+            val selected = selectedLyricsSource?.let(lyricsProviderResults::get) ?: found ?: plainLocal
             _lyrics.value = selected?.lines
             _lyricsSource.value = selected?.source
             _lyricsChecked.value = true
@@ -2683,7 +2714,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 addons.map { addon ->
                     async {
                         withTimeoutOrNull(ADDON_SEARCH_TIMEOUT_MS) {
-                            runCatching { addon.search(q, limit = ADDON_SEARCH_LIMIT) }.getOrDefault(emptyList())
+                            searchAddonJapanese(addon, q, ADDON_SEARCH_LIMIT)
                         } ?: emptyList()
                     }
                 }.map { it.await() }
@@ -2694,6 +2725,61 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             _addonResults.value = UiState.Success(merged)
         }
+    }
+
+    /**
+     * One addon, asked the way a Japanese catalogue entry may be filed.
+     *
+     * The typed spelling goes first and alone. Only a weak answer earns the
+     * kana, spacing and romaji variants, so an ordinary successful search
+     * does not turn into several requests to Qtide or another addon. Rows
+     * from every spelling are merged by source id and by the recording's
+     * normalised title, artist and duration, then ranked for the original
+     * query rather than for whichever variant happened to find them.
+     */
+    private suspend fun searchAddonJapanese(
+        addon: AddonSource,
+        query: String,
+        limit: Int,
+    ): List<Song> = coroutineScope {
+        val variants = if (JapaneseTrackMatcher.containsJapanese(query)) {
+            JapaneseTrackMatcher.queryVariants(query, limit = 3)
+        } else {
+            listOf(query)
+        }
+        val first = runCatching { addon.search(variants.first(), limit = limit) }.getOrDefault(emptyList())
+        fun score(song: Song): Int = JapaneseTrackMatcher.searchScore(
+            query,
+            JapaneseTrackMatcher.Track(song.title, song.artist, song.albumName, song.durationMillis()),
+        )
+        val expansions = if (variants.size <= 1 || first.any { score(it) >= 100 }) {
+            emptyList()
+        } else {
+            variants.drop(1).map { variant ->
+                async {
+                    runCatching { addon.search(variant, limit = limit) }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
+        }
+        val seenIds = HashSet<String>()
+        val seenRecordings = HashSet<String>()
+        (first + expansions)
+            .filter { song ->
+                seenIds.add(song.videoId) && seenRecordings.add(
+                    JapaneseTrackMatcher.dedupeKey(
+                        song.title,
+                        song.artist,
+                        song.durationMillis(),
+                    ),
+                )
+            }
+            .withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<Song>> { score(it.value) }
+                    .thenBy { it.index },
+            )
+            .map { it.value }
+            .take(limit)
     }
 
     /**
@@ -2850,7 +2936,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // see [SourceResolver.substituteForYouTube] — which upgrades
                 // the ones it holds without any of them having to be a
                 // separate row to pick between.
-                val result = YtMusicRepository.searchPage(request.query, request.filter, request.anonymous)
+                val initialResult = YtMusicRepository.searchPage(request.query, request.filter, request.anonymous)
+                // A Japanese spelling can miss the catalogue's own filing even
+                // when the recording is there. The typed query still goes
+                // first and alone; only a weak first page earns kana, spacing
+                // and romaji variants, merged back under the original query.
+                val result = initialResult.getOrNull()?.let { page ->
+                    if (!JapaneseTrackMatcher.containsJapanese(request.query) ||
+                        page.rows.any { searchResultJapaneseScore(request.query, it) >= 100 }
+                    ) {
+                        initialResult
+                    } else {
+                        val variants = JapaneseTrackMatcher.queryVariants(request.query, limit = 3).drop(1)
+                        val expandedRows = coroutineScope {
+                            variants.map { variant ->
+                                async {
+                                    YtMusicRepository.searchPage(variant, request.filter, request.anonymous)
+                                        .getOrNull()?.rows.orEmpty()
+                                }
+                            }.awaitAll().flatten()
+                        }
+                        if (expandedRows.isEmpty()) {
+                            initialResult
+                        } else {
+                            val seen = HashSet<String>()
+                            val merged = (page.rows + expandedRows)
+                                .filter { seen.add(searchResultJapaneseKey(it)) }
+                                .withIndex()
+                                .sortedWith(
+                                    compareByDescending<IndexedValue<SearchResult>> {
+                                        searchResultJapaneseScore(request.query, it.value)
+                                    }.thenBy { it.index },
+                                )
+                                .map { it.value }
+                            Result.success(page.copy(rows = merged))
+                        }
+                    }
+                } ?: initialResult
                 // A search that has been superseded shouldn't land on screen,
                 // whether it succeeded or failed.
                 if (request.requestId != newestRequestId.get()) return@collectLatest
@@ -2890,7 +3012,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 addons.map { addon ->
                     async {
                         withTimeoutOrNull(EXTRAS_ADDON_TIMEOUT_MS) {
-                            runCatching { addon.search(request.query, limit = EXTRAS_PER_SOURCE) }.getOrDefault(emptyList())
+                            searchAddonJapanese(addon, request.query, EXTRAS_PER_SOURCE)
                         } ?: emptyList()
                     }
                 }.awaitAll()
@@ -3061,6 +3183,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         searchSession = SearchSession(key, requestId, _filter.value, page.continuation)
         prefetchTopResult(rows)
         return UiState.Success(rows)
+    }
+
+    private fun searchResultJapaneseScore(query: String, row: SearchResult): Int = when (row) {
+        is SearchResult.TopTrack -> JapaneseTrackMatcher.searchScore(
+            query,
+            JapaneseTrackMatcher.Track(row.song.title, row.song.artist, row.song.albumName, row.song.durationMillis()),
+        )
+        is SearchResult.Track -> JapaneseTrackMatcher.searchScore(
+            query,
+            JapaneseTrackMatcher.Track(row.song.title, row.song.artist, row.song.albumName, row.song.durationMillis()),
+        )
+        is SearchResult.Browse -> JapaneseTrackMatcher.searchScore(
+            query,
+            JapaneseTrackMatcher.Track(row.item.title, row.item.subtitle),
+        )
+    }
+
+    private fun searchResultJapaneseKey(row: SearchResult): String = when (row) {
+        is SearchResult.TopTrack -> "song:" + JapaneseTrackMatcher.dedupeKey(
+            row.song.title,
+            row.song.artist,
+            row.song.durationMillis(),
+        )
+        is SearchResult.Track -> "song:" + JapaneseTrackMatcher.dedupeKey(
+            row.song.title,
+            row.song.artist,
+            row.song.durationMillis(),
+        )
+        is SearchResult.Browse -> "browse:${row.item.type}:" +
+            JapaneseTrackMatcher.compactKey(row.item.title) + "|" +
+            JapaneseTrackMatcher.compactKey(row.item.subtitle)
     }
 
     private fun searchResultKey(row: SearchResult): String = when (row) {

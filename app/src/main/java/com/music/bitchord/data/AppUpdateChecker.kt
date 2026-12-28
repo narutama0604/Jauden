@@ -83,6 +83,13 @@ object AppUpdateChecker {
     @Volatile
     private var activeCall: Call? = null
 
+    /**
+     * This Japanese/offline mod is signed and packaged separately from Auden.
+     * Following Auden's releases would offer an APK that cannot update this
+     * applicationId, so update checks stay off until the mod has its own
+     * release repository.
+     */
+    private const val MOD_UPDATES_ENABLED = false
     private const val REPO = "Yahel0506/Auden"
     private const val LATEST_RELEASE_URL = "https://api.github.com/repos/$REPO/releases/latest"
 
@@ -144,6 +151,10 @@ object AppUpdateChecker {
 
     /** Asks GitHub what there is, and says whether that is an update; one no longer on offer is withdrawn. */
     suspend fun check(): Boolean = withContext(Dispatchers.IO) {
+        if (!MOD_UPDATES_ENABLED) {
+            _available.value = null
+            return@withContext false
+        }
         runCatching {
             val followsBetas = AppSettings.betaUpdates.value
             val request = Request.Builder()

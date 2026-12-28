@@ -1,5 +1,7 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.search.JapaneseTrackMatcher
+
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -161,12 +163,24 @@ object LyricsRepository {
         val searchTitle = title.forLyricsSearch()
         val searchArtist = artist.artistForLyricsSearch()
 
+        // Sonata's Japanese alias lookup runs beside identification, not in
+        // front of it: providers still get the Japanese spelling first, and
+        // only a miss spends the English catalogue spelling.
+        val aliasDeferred = async(Dispatchers.IO) {
+            runCatching {
+                JapaneseLyricsAlias.lookup(searchTitle, searchArtist, durationMs)
+            }.getOrNull()
+        }
+
         // Settled before anyone is asked for words, so every source that can
         // name the recording does. What the caller knows beats what we worked
         // out last time, and both beat asking again.
         val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[videoId]
         val hit = if (known == null) {
             identify(videoId, searchTitle, searchArtist, durationMs, album, sequence)
+                ?: withTimeoutOrNull(IDENTIFY_TIMEOUT_MS) { aliasDeferred.await() }?.let { alias ->
+                    identify(videoId, alias.title, alias.artist, durationMs, alias.album ?: album, sequence)
+                }
         } else {
             null
         }
@@ -180,7 +194,7 @@ object LyricsRepository {
             source to async(Dispatchers.IO, start = startMode) {
                 onSourceStarted?.invoke(source)
                 try {
-                    val found = fetch(
+                    var artifact = fetch(
                         source,
                         videoId,
                         searchTitle,
@@ -190,7 +204,33 @@ object LyricsRepository {
                         recording,
                         hit,
                         documents::get,
-                    )?.let { result(source, it.lines, it) }
+                    )
+                    val queries = if (artifact == null) {
+                        fallbackLyricsQueries(
+                            source,
+                            searchTitle,
+                            searchArtist,
+                            album,
+                            aliasDeferred,
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    for ((queryTitle, queryArtist, queryAlbum) in queries) {
+                        artifact = fetch(
+                            source,
+                            videoId,
+                            queryTitle,
+                            queryArtist,
+                            durationMs,
+                            queryAlbum,
+                            recording,
+                            hit,
+                            documents::get,
+                        )
+                        if (artifact != null) break
+                    }
+                    val found = artifact?.let { result(source, it.lines, it) }
                     onSourceResult?.invoke(source, found)
                     found
                 } catch (cancelled: CancellationException) {
@@ -212,8 +252,43 @@ object LyricsRepository {
             // Whoever lost the race is no longer worth waiting on, and
             // coroutineScope will not return while they are still running.
             racing.forEach { it.second.cancel() }
+            aliasDeferred.cancel()
             documents.cancel()
         }
+    }
+
+    /**
+     * Fallback spellings after the cleaned Japanese title and artist miss.
+     *
+     * The English alias leads, then one kana/spacing variant. Video-id
+     * providers ignore names, so they are asked once rather than once per
+     * spelling.
+     */
+    private suspend fun fallbackLyricsQueries(
+        source: LyricsSource,
+        title: String,
+        artist: String,
+        album: String?,
+        aliasDeferred: Deferred<JapaneseLyricsAlias.Alias?>,
+    ): List<Triple<String, String, String?>> {
+        if (source == LyricsSource.SIMP_MUSIC ||
+            source == LyricsSource.YOUTUBE_TRANSCRIPT ||
+            source == LyricsSource.YOUTUBE_MUSIC
+        ) {
+            return emptyList()
+        }
+        val alias = withTimeoutOrNull(4_000L) { aliasDeferred.await() }
+        val variantTitle = JapaneseTrackMatcher.titleVariants(title).drop(1).firstOrNull()
+        val variantArtist = JapaneseTrackMatcher.artistVariants(artist).drop(1).firstOrNull()
+        return listOfNotNull(
+            alias?.let { Triple(it.title, it.artist, it.album ?: album) },
+            if (variantTitle != null || variantArtist != null) {
+                Triple(variantTitle ?: title, variantArtist ?: artist, album)
+            } else {
+                null
+            },
+        ).filter { it.first != title || it.second != artist }
+            .distinctBy { it.first + "|" + it.second }
     }
 
     /** The best answer among the sources that have already finished, in priority order. */

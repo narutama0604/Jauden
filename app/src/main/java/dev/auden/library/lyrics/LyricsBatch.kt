@@ -2,7 +2,12 @@ package dev.auden.library.lyrics
 
 import android.content.Context
 import com.music.bitchord.R
+import com.music.bitchord.data.lyrics.EmbeddedLyrics
+import com.music.bitchord.data.lyrics.LocalSidecarLyrics
 import com.music.bitchord.data.lyrics.LyricsRepository
+import com.music.bitchord.data.lyrics.LyricsSerializer
+import com.music.bitchord.data.lyrics.LyricsSource
+import com.music.bitchord.data.search.JapaneseTrackMatcher
 import com.music.bitchord.download.Downloads
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.model.Song
@@ -21,12 +26,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Finds lyrics for a whole album, playlist or folder in the background and keeps them, so they are there
- * offline later. Every song is looked up again, so a better version found since replaces the one kept, and
- * a downloaded song's lyrics file and tag are rewritten to match.
+ * offline later. Lyrics already on the device — a stored variant, a same-stem sidecar, or embedded words —
+ * are imported or recognised first. Online misses are remembered for a week so repeating a batch does not
+ * spend the same provider requests on tracks nobody has lyrics for.
  *
  * Reports on a notification as it goes; a batch is long enough that nobody should have to watch the screen.
  */
@@ -36,6 +43,8 @@ object LyricsBatch {
     /** Leaves time to keep what was found when the word-synced search runs long. */
     private const val SETTLE_MS = PER_SONG_MS - 3_000L
     private const val NOTIFICATION_ID = 0x9300
+    private const val MISS_PREFS = "lyrics_batch_misses"
+    private const val MISS_TTL_MS = 7L * 24 * 60 * 60 * 1_000
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _running = MutableStateFlow(false)
@@ -51,7 +60,6 @@ object LyricsBatch {
                 val sources = AppSettings.lyricsSources.value
                 val order = AppSettings.lyricsSourceOrder.value
                 val todo = songs.distinctBy { LyricsStore.key(it) }
-                    .filter { SongIdentity.seconds(it.durationText) != null }
                 if (todo.isEmpty()) {
                     notification.finish(app.getString(R.string.lyrics_batch_title, title), app.getString(R.string.lyrics_batch_nothing))
                     return@launch
@@ -64,22 +72,52 @@ object LyricsBatch {
                     todo.map { song ->
                         async {
                             gate.withPermit {
-                                val result = withTimeoutOrNull(PER_SONG_MS) {
-                                    runCatching {
-                                        LyricsRepository.lyrics(
-                                            videoId = song.videoId, title = song.title, artist = song.artist,
-                                            durationMs = (SongIdentity.seconds(song.durationText) ?: 0) * 1000L,
-                                            album = song.albumName, sources = sources, order = order,
-                                            prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
-                                            settleAfterMs = SETTLE_MS,
-                                        )
-                                    }.getOrNull()
+                                val durationMs = (SongIdentity.seconds(song.durationText) ?: 0) * 1000L
+                                val key = LyricsStore.key(song)
+                                val alreadyKept = LyricsStore.variants(app, key)
+                                val local = if (alreadyKept.none { it.synced }) {
+                                    localLyrics(app, song)
+                                } else {
+                                    null
                                 }
-                                result?.artifact?.let {
-                                    LyricsStore.save(app, LyricsStore.key(song), it, makeActive = true)
-                                    Downloads.replaceLyrics(app, song, it)
-                                    found.incrementAndGet()
+                                local?.artifact?.let {
+                                    LyricsStore.save(
+                                        app,
+                                        key,
+                                        it,
+                                        makeActive = LyricsStore.activeProvider(app, key) == null,
+                                    )
                                 }
+                                val keptSynced = alreadyKept.any { it.synced } ||
+                                    local?.lines?.any { it.timeMs > 0L } == true
+                                val keptWordSynced = alreadyKept.any { it.wordSynced } ||
+                                    local?.lines?.any { it.isWordSynced } == true
+                                val enough = keptWordSynced ||
+                                    (keptSynced && !AppSettings.prioritizeSyllableSync.value)
+                                val missKey = missKey(song, durationMs)
+                                val result = if (enough || durationMs <= 0L || recentlyMissed(app, missKey)) {
+                                    null
+                                } else {
+                                    withTimeoutOrNull(PER_SONG_MS) {
+                                        runCatching {
+                                            LyricsRepository.lyrics(
+                                                videoId = song.videoId, title = song.title, artist = song.artist,
+                                                durationMs = durationMs,
+                                                album = song.albumName, sources = sources, order = order,
+                                                prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
+                                                settleAfterMs = SETTLE_MS,
+                                            )
+                                        }.getOrNull()
+                                    }
+                                }
+                                if (result?.artifact != null) {
+                                    LyricsStore.save(app, key, result.artifact, makeActive = true)
+                                    Downloads.replaceLyrics(app, song, result.artifact)
+                                    clearMiss(app, missKey)
+                                } else if (!enough && durationMs > 0L && !recentlyMissed(app, missKey)) {
+                                    rememberMiss(app, missKey)
+                                }
+                                if (enough || result?.artifact != null) found.incrementAndGet()
                                 val n = done.incrementAndGet()
                                 notification.progress(app.getString(R.string.identifying_progress, n, todo.size), n, todo.size)
                             }
@@ -94,5 +132,39 @@ object LyricsBatch {
                 _running.value = false
             }
         }
+    }
+
+    private suspend fun localLyrics(context: Context, song: Song): LyricsRepository.Result? {
+        LocalSidecarLyrics.forLocalFile(context, song.localUri, song.localPath)?.let { return it }
+        val embedded = song.localUri?.let { EmbeddedLyrics.forUri(context, it) } ?: return null
+        val artifact = LyricsSerializer.fromLines(LyricsSource.LRCLIB, embedded) ?: return null
+        return LyricsRepository.Result(LyricsSource.LRCLIB, embedded, artifact)
+    }
+
+    private fun missKey(song: Song, durationMs: Long): String {
+        val identity = song.videoId + "|" +
+            JapaneseTrackMatcher.dedupeKey(song.title, song.artist, durationMs)
+        return MessageDigest.getInstance("SHA-256")
+            .digest(identity.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    private fun recentlyMissed(context: Context, key: String): Boolean {
+        val at = context.getSharedPreferences(MISS_PREFS, Context.MODE_PRIVATE).getLong(key, 0L)
+        return at > 0L && System.currentTimeMillis() - at < MISS_TTL_MS
+    }
+
+    private fun rememberMiss(context: Context, key: String) {
+        context.getSharedPreferences(MISS_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(key, System.currentTimeMillis())
+            .apply()
+    }
+
+    private fun clearMiss(context: Context, key: String) {
+        context.getSharedPreferences(MISS_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(key)
+            .apply()
     }
 }

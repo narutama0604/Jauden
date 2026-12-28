@@ -1,3 +1,4 @@
+import java.util.Base64
 import java.util.Properties
 import java.security.MessageDigest
 import java.io.FileInputStream
@@ -134,7 +135,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.auden.app"
+        applicationId = "dev.jauden.app"
         // 26 keeps reach wide; real-time blur (RenderEffect) kicks in on API 31+,
         // Haze falls back to a translucent scrim below that.
         minSdk = 26
@@ -167,7 +168,7 @@ android {
         // Which release assets are this app's: the phone and TV APKs ship in
         // the same GitHub release, told apart by file name. See
         // AppUpdateChecker.apkAssetUrl.
-        buildConfigField("String", "UPDATE_APK_PREFIX", "\"Auden-\"")
+        buildConfigField("String", "UPDATE_APK_PREFIX", "\"Jauden-\"")
     }
 
     splits {
@@ -204,16 +205,29 @@ android {
     productFlavors {
         create("dev") {
             dimension = "env"
-            applicationId = "dev.auden.app.dev"
-            resValue("string", "app_name", "Auden Dev")
+            applicationId = "dev.jauden.app.dev"
+            resValue("string", "app_name", "Jauden Dev")
         }
         create("prod") {
             dimension = "env"
-            // Matches defaultConfig — this is the package already shipped/installed.
+            applicationId = "dev.jauden.app"
+            resValue("string", "app_name", "Jauden")
         }
     }
 
     signingConfigs {
+        // Personal Japanese/offline mod: the fixed keystore is kept in the
+        // source as base64 text and decoded by decodeModKeystore below, so
+        // every CI artifact can update the previous personal build in place.
+        // Anyone with the source can sign with this key; it is not a public
+        // distribution identity.
+        create("mod") {
+            storeFile = File(projectDir, "build/mod-signing.keystore")
+            storeType = "PKCS12"
+            storePassword = "bitchord-jp-mod"
+            keyAlias = "bitchord-jp-mod"
+            keyPassword = "bitchord-jp-mod"
+        }
         // Both halves have to be there, not just the properties file: it *names*
         // the keystore rather than containing it, and both are gitignored
         // separately, so a checkout can easily end up with the one and not the
@@ -235,6 +249,7 @@ android {
     buildTypes {
         debug {
             if (betaSuffix.isNotEmpty()) versionNameSuffix = "-$betaSuffix"
+            signingConfig = signingConfigs.getByName("mod")
         }
         release {
             // Carried here too — see [betaSuffix]. A sideloaded beta is a
@@ -261,9 +276,7 @@ android {
                 // Strips every android.util.Log call; the benchmark build leaves it out.
                 "proguard-release-logs.pro"
             )
-            // Null without a keystore to sign with: the build then produces
-            // app-release-unsigned.apk instead of failing outright.
-            signingConfig = signingConfigs.findByName("release")
+            signingConfig = signingConfigs.getByName("mod")
         }
         /*
          * The release build, installable next to the dev and prod apps: same R8,
@@ -283,7 +296,7 @@ android {
                     "proguard-rules.pro",
                 ),
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("mod")
             applicationIdSuffix = ".benchmark"
             matchingFallbacks += listOf("release")
         }
@@ -658,5 +671,26 @@ if (providers.gradleProperty("bitchord.bundleWear").orNull != "false" && findPro
             apks.from(rootProject.layout.projectDirectory.dir("wearos/build/outputs/apk/$flavor/$type"))
         }
         variant.sources.assets?.addGeneratedSourceDirectory(bundle, BundleWearApk::outputDir)
+    }
+}
+
+// Decode the fixed personal-mod signing keystore from base64 source text.
+// No configuration-time IO: configuration cache rejects it, and the task's
+// inputs/outputs let Gradle skip the work when nothing changed.
+val decodeModKeystore by tasks.registering {
+    val input = file("mod-signing.keystore.b64")
+    val output = layout.buildDirectory.file("mod-signing.keystore")
+    inputs.file(input)
+    outputs.file(output)
+    doLast {
+        val out = output.get().asFile
+        out.parentFile.mkdirs()
+        out.writeBytes(Base64.getMimeDecoder().decode(input.readText()))
+    }
+}
+
+tasks.configureEach {
+    if (name.startsWith("package") || name.startsWith("validateSigning")) {
+        dependsOn(decodeModKeystore)
     }
 }
