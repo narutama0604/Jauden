@@ -110,14 +110,15 @@ object LyricsBatch {
                                         }.getOrNull()
                                     }
                                 }
-                                if (result?.artifact != null) {
-                                    LyricsStore.save(app, key, result.artifact, makeActive = true)
-                                    Downloads.replaceLyrics(app, song, result.artifact)
+                                val resultArtifact = result?.artifact
+                                if (resultArtifact != null) {
+                                    LyricsStore.save(app, key, resultArtifact, makeActive = true)
+                                    Downloads.replaceLyrics(app, song, resultArtifact)
                                     clearMiss(app, missKey)
                                 } else if (!enough && durationMs > 0L && !recentlyMissed(app, missKey)) {
                                     rememberMiss(app, missKey)
                                 }
-                                if (enough || result?.artifact != null) found.incrementAndGet()
+                                if (enough || resultArtifact != null) found.incrementAndGet()
                                 val n = done.incrementAndGet()
                                 notification.progress(app.getString(R.string.identifying_progress, n, todo.size), n, todo.size)
                             }
