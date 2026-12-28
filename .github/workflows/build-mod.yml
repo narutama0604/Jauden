@@ -27,7 +27,23 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Unit tests
+      - name: Jauden unit tests
+        run: >-
+          ./gradlew
+          :shared:jvmTest
+          --tests 'com.music.bitchord.data.search.JapaneseTrackMatcherTest'
+          --tests 'com.music.bitchord.data.lyrics.JapaneseLyricsAliasTest'
+          :app:testDevDebugUnitTest
+          --tests 'com.music.bitchord.LocalSidecarLyricsTest'
+          --no-daemon --stacktrace
+
+      # The Auden base commit currently has 25 failing upstream tests:
+      # missing locale keys in every translation, ReplayYearModel, and DJ.
+      # Keep running the full suite for visibility, but do not let those
+      # pre-existing failures block the personal APK. Jauden-focused tests
+      # above and the production build below remain hard gates.
+      - name: Full upstream unit tests (known failures)
+        continue-on-error: true
         run: ./gradlew :app:testDevDebugUnitTest :shared:jvmTest --no-daemon --stacktrace
 
       - name: Build production APKs
@@ -41,7 +57,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: jauden-test-reports

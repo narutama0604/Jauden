@@ -79,6 +79,12 @@ The phone app requires JDK 17+, Android SDK platform 37, NDK and CMake
 ./gradlew :app:assembleProdRelease
 ```
 
-CI also runs unit tests and a dev debug build. A successful build proves
-compilation and packaging only; playback, Qtide search, lyrics providers and
-local-file access still need device verification.
+CI hard-gates the Jauden-focused unit tests and the production APK build.
+It also runs the full upstream unit-test suite for visibility. At the Auden
+base commit that suite has 25 known failures: every locale is missing 71
+newer string keys, and ReplayYearModel and DJ tests fail. Those upstream
+failures are reported but do not block the personal APK.
+
+A successful build proves compilation and packaging only; playback, Qtide
+search, lyrics providers and local-file access still need device
+verification.
